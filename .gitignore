@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 都在内网，获取.env不需要保密？
+.env  
+
+# 杂七杂八
+postgre_data/
+study/
