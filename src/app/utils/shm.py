@@ -18,6 +18,8 @@ class SharedMemoryManager:
             'running': 0,  # 终止运行标志
             'config': 1,  # 配置表
             'use_model': 2,  # 使用模型发生变化
+            'config1': 3,  # 配置表1
+            'config2': 4,  # 配置表2
         }
 
         if shm_name := os.getenv("SHM_NAME"):  # 正常由gunicorn传入
@@ -29,6 +31,8 @@ class SharedMemoryManager:
             self.owns_memory = True
             params = {'create': True, 'size': 30}
         self._shm = shared_memory.SharedMemory(**params)
+        if self.owns_memory:
+            self._shm.buf[0] = 0  # 初始化共享内存
         self.tag = list(self._shm.buf)
 
 
@@ -36,11 +40,13 @@ class SharedMemoryManager:
         index = self.regis[key]
         return self._shm.buf[index]  # 直接读取最新
 
-    def is_latest(self, key, sync=False):
+    def need_upgrade(self, key, sync=False):
         index = self.regis[key]
-        is_latest = self.tag[index] == self._shm.buf[index]  
-        if not is_latest and sync:
-            self.tag[index] = self._shm.buf[0]
+        need_upgrade = self.tag[index] != self._shm.buf[index]  
+        if need_upgrade and sync:
+            # 直接修改，避免惊群效应
+            self.tag[index] = self._shm.buf[index]
+        return need_upgrade
 
 
     def push(self, key, value:int | None = None, delta:int | None = None):

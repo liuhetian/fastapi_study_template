@@ -74,12 +74,14 @@ SHM_NAME = "gunicorn_shared_mem"
 def on_starting(server):
     # 尝试连接到已存在的共享内存，如果不存在则创建新的
     try:
-        server._shared_memory = shared_memory.SharedMemory(
+        smn = shared_memory.SharedMemory(
             name=SHM_NAME,
             create=True,
             size=30,
             track=False,
         )
+        smn.buf[0] = 0  # 初始化共享内存
+        server._shared_memory = smn
         logger.success(f"创建新的共享内存: {SHM_NAME}")
     except FileExistsError:
         logger.success(f"连接到已存在的共享内存: {SHM_NAME}")

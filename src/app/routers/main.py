@@ -9,22 +9,27 @@ from ..utils.shm import shm
 from ..utils.runner import runner
 from ..database import get_session
 from ..models import Response 
-from ..models.task1 import RequestData, Data, ResponseData
+from ..models.task1 import HeroCreate, Hero, ResponseData
+from ..utils.localtable import tables
 
 router = APIRouter(tags=['主页'], prefix='/main')
 
 @router.post('/', response_model=Response[ResponseData])
-async def add_sentiment(
-    data: RequestData,
+async def add_hero(
+    hero: HeroCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    
-    data = Data.model_validate(data)
-    session.add(data)
+    config1 = tables['config1']
+    logger.debug(config1)  # use config table in memory
+
+    use_model = shm['use_model']
+
+    hero_db = Hero.model_validate(hero)
+    session.add(hero_db)
     await session.commit()
 
     # 获取最新数据
-    await session.refresh(data)
+    await session.refresh(hero_db)
     
     # 模拟一些耗时操作，比如调用模型，
     # 尽量避免
@@ -32,10 +37,7 @@ async def add_sentiment(
     await asyncio.sleep(1)
     logger.debug(f'耗时操作完成')
 
-    res = ResponseData(
-        exec_time=1,
-        **data.model_dump(),
-    )
+    res = ResponseData(exec_time=1, use_model=use_model, **hero_db.model_dump())
     return Response(data=res)
 
 
@@ -46,27 +48,40 @@ async def put_use_model(
     # 通过共享内存，快速提醒gunicorn的所有进程更新配置
     # 如果是分布式部署，那么还是需要将共享内存改为redis 
     
-    new_value = shm.push('config', delta=1)
+    new_value = shm.push('use_model', delta=1)
     return Response(data={'new_value': new_value})
+
 
 
 @router.get('/use_model')
 async def get_use_model(
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    value = shm['config']
+    value = shm['use_model']
     return Response(data={'value': value})
 
+
+tables_enum = tables.get_table_enum()
     
+@router.put('/update_table/{table_name}')
+async def put_update_table(
+    table_name: tables_enum,
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    await tables.update_table(table_name)
+    logger.debug(tables[table_name])
+    return Response(data={'table_name': table_name})
+
+
 
 # 流式传输
-@router.get('/stream', response_model=Response[ResponseData])
+@router.get('/stream')  # response_model=Response[ResponseData]
 async def stream_sentiment(
     # data: RequestData,
     get_session: Annotated[AsyncSession, Depends(get_session)],
 ):
     async def stream_response():
-        for i in range(10):
+        for i in range(30):
             if not runner:
                 # 进行一些清理工作
                 logger.info('🛑 stop streaming and clean up')
@@ -84,6 +99,7 @@ async def stream_sentiment(
         headers={
             'Cache-Control': 'no-cache',
             'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
         }
     )
 

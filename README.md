@@ -1,171 +1,171 @@
-AICS-UST2 · FastAPI 模板（异步 Postgres / 优雅流式 / 共享内存 / SQLModel）
+## AICS-UST2：FastAPI 教学模板（流式传输 + 共享数据设计）
 
-### 亮点特性
+本项目是一个面向教学与内网业务实践的 FastAPI 模板，展示了：
 
-- **异步 Postgres**: 基于 SQLModel + SQLAlchemy Async（驱动 `asyncpg`），支持 `AsyncSession` 与自动建表，连接池参数开箱可调。
-- **优雅的流式传输（SSE，含停止）**: 使用 `StreamingResponse` 输出标准 `text/event-stream`，配合 `GracefulRunner` 支持收到停止信号时发送最后一条“停止”事件并清理资源。
-- **Gunicorn 多进程共享内存通信**: 通过 `multiprocessing.shared_memory` 在多个 worker 之间做轻量共享状态（如开关/配置），无需外部服务；提供简单的增量更新与读取接口。分布式部署可无缝切换到 Redis。
-- **SQLModel 继承风格（最新文档）**: 通过 `BaseData` 作为基类统一字段，`Data(table=True)` 声明表，`RequestData` 作为入参模型，风格整洁、类型友好。
-- **统一响应模型**: `Response[T]` 泛型响应壳，配合 Pydantic v2 使用，接口返回结构一致。
-- **配置集中化**: 使用 `pydantic-settings` 管理 `.env`，含 `ENVIRONMENT` 枚举、CORS、Sentry（在 STAGING/GOLD 环境强制校验 `SENTRY_DSN`）。
+- 优雅的 Server-Sent Events（SSE）流式传输
+- 多进程间共享数据的高效设计与实现（基于 Python `multiprocessing.shared_memory`）
+- 配置表本地内存缓存 + 共享内存触发增量更新
+- 业务数据持久化到 PostgreSQL，异步访问（`SQLModel` + `asyncpg`）
+- Gunicorn 多进程部署与共享内存初始化
+
 
 ### 目录结构（节选）
 
-```
-entrepoints/
-  ├─ gunicorn.sh                  # 生产启动脚本（uv + gunicorn）
-  └─ gunicorn_config.py           # Gunicorn 配置（含共享内存初始化）
-src/app/
-  ├─ main.py                      # FastAPI 应用入口（自动建表/CORS/路由注册）
-  ├─ config.py                    # 配置中心（ENV/Sentry/CORS/DB 等）
-  ├─ database.py                  # 异步/同步 Engine 与 AsyncSession 提供器
-  ├─ models/
-  │   ├─ __init__.py              # Response[T]
-  │   └─ task1.py                 # BaseData/RequestData/Data/ResponseData
-  ├─ routers/
-  │   └─ main.py                  # 业务路由（DB 写入 / 共享内存 / 流式传输）
-  └─ utils/
-      ├─ shm.py                   # 共享内存工具（跨 worker 同步简单状态）
-      └─ runner.py                # 优雅停止（信号 -> 流式停止）
-```
+- `src/app/main.py`：FastAPI 应用入口（包含 lifespan、路由装载、CORS、Sentry）
+- `src/app/routers/main.py`：示例路由，覆盖 CRUD、SSE 流、共享内存读写、配置表更新
+- `src/app/utils/shm.py`：共享内存管理器 `SharedMemoryManager`
+- `src/app/utils/localtable.py`：本地配置表缓存 `ConfigTable`（Pandas DataFrame 存内存）
+- `src/app/utils/runner.py`：优雅退出与流式传输的停止机制 `GracefulRunner`
+- `src/app/models/task1.py`：示例数据模型（`SQLModel` + `pydantic`）
+- `src/app/database.py`：PostgreSQL 连接与异步会话
+- `src/app/config.py`：应用配置（环境、CORS、Sentry、数据库等）
+- `entrepoints/gunicorn_config.py`：Gunicorn 配置（含共享内存段创建/连接）
+- `entrepoints/gunicorn.sh`：生产启动脚本（`uv run gunicorn ...`）
+- `src/tools/generate_config.py`：生成示例配置表 `config1`/`config2`
 
-### 环境准备
 
-- Python: `>= 3.13`
-- 推荐使用 `uv`（极速 Python 包管理器）
+## 设计理念（共享数据）
+
+根据访问频率与数据复杂度划分存储策略：
+
+- 高频读取、结构简单的数据（如“是否切换备用模型”的开关，或小型配置表）：
+  - 使用共享内存作为“跨进程信号/小量状态”的单一事实来源，例如 `use_model`。
+  - 或者把完整配置表常驻进程内存（`ConfigTable` 将表以 DataFrame 缓存），仅用共享内存做“是否需要更新”的轻量通知。
+  - 通过 `need_upgrade(sync=True)` 的同步标签，避免进程同时触发更新造成“惊群效应”。
+
+- 低频读取或无法常驻内存的数据（正常业务数据、用户信息等）：
+  - 存入 PostgreSQL，通过异步会话访问。
+
+当需要分布式跨机器同步时，可将共享内存替换为 Redis 等外部中间件；当前实现针对同机多进程（Gunicorn）场景做了极简与高性能的权衡。
+
+
+### 关键实现
+
+- 共享内存管理器：`src/app/utils/shm.py`
+  - 维护一个 `regis` 索引表，将逻辑键（如 `use_model`/`config1`）映射到共享内存中的字节位。
+  - `__getitem__(key)` 直接从共享内存读取最新值，延迟极低。
+  - `need_upgrade(key, sync=True)`：基于本地 `tag` 与共享内存对比判断是否需要更新；`sync=True` 时会抢先同步本地 `tag`，以减少并发更新风暴。
+  - `push(key, value|delta)`：写入共享内存，同时更新本地 `tag`，值范围 0-255（环形计数）。
+
+- 配置表缓存：`src/app/utils/localtable.py`
+  - 进程启动时，使用同步引擎把 `config1`/`config2` 读入内存（Pandas DataFrame）。
+  - 读取 `tables[table_name]` 时，如果共享内存提示该表需要更新，则异步刷新。
+  - 显式调用 `update_table(table_name)` 会执行更新逻辑并 `shm.push(table_name, delta=1)` 通知其他进程。
+
+- 流式传输与优雅退出：
+  - `src/app/routers/main.py` 的 `/main/stream` 采用 SSE，按秒推送；
+  - `src/app/utils/runner.py` 的 `GracefulRunner` 捕获 SIGINT/SIGTERM，置位后流式协程检测到状态会“主动收尾并结束推送”，缩短关停时间，避免 FD 争用。
+
+- 多进程初始化（Gunicorn）：`entrepoints/gunicorn_config.py`
+  - `on_starting` 在主进程创建或连接共享内存段，并通过 `SHM_NAME` 环境变量传递给子进程。
+  - `worker_tmp_dir=/dev/shm`，降低临时文件 IO 开销。
+
+
+## 快速开始
+
+### 1. 环境准备
+
+- Python ≥ 3.13（见 `pyproject.toml`）
+- 推荐安装 [`uv`](https://github.com/astral-sh/uv) 作为包管理与运行工具（也可用 `pip`）
 
 ```bash
-# 安装依赖
+# 使用 uv
 uv sync
 
-# 或使用 pip（需自行创建虚拟环境）
-pip install -r <(python -m piptools compile pyproject.toml)  # 可按需调整
+# 或使用 pip
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
 ```
 
-创建 `.env`（示例）：
+### 2. 数据库配置
 
-```env
+配置文件读取环境变量（见 `src/app/config.py`）：
+
+- `DATABASE_URL`（同步）
+- `DATABASE_ASYNC_URL`（异步）
+
+示例（`.env`）：
+
+```bash
+DATABASE_URL=postgresql+psycopg2://user:password@localhost:5432/aics
+DATABASE_ASYNC_URL=postgresql+asyncpg://user:password@localhost:5432/aics
 ENVIRONMENT=DEV
-
-# 同步与异步 DSN（Postgres）
-DATABASE_URL=postgresql://user:pass@localhost:5432/dbname
-DATABASE_ASYNC_URL=postgresql+asyncpg://user:pass@localhost:5432/dbname
-
-# 在 STAGING/GOLD 环境必须提供
-# SENTRY_DSN=https://<key>@sentry.io/<project>
-
-# 可选：允许跨域
-# CORS_ORIGINS=["*"]
-# CORS_HEADERS=["*"]
 ```
 
-### 启动
+首次生成示例配置表（`config1`/`config2`）：
 
-- 开发（自动重载）：
+```bash
+uv run python src/tools/generate_config.py
+```
+
+应用启动时会自动创建业务表（见 `src/app/main.py` lifespan）。
+
+### 3. 本地开发启动
 
 ```bash
 uv run uvicorn src.app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-- 生产（Gunicorn，多进程 + 共享内存）：
+访问文档：`http://localhost:8000/docs`
+
+### 4. 生产启动（Gunicorn）
 
 ```bash
-uv run bash entrepoints/gunicorn.sh
-# 等价：
-uv run gunicorn -k uvicorn.workers.UvicornWorker \
-  -c entrepoints/gunicorn_config.py src.app.main:app
+bash entrepoints/gunicorn.sh
+
+# 可覆盖变量：
+# MODULE_NAME=src.app.main VARIABLE_NAME=app \
+# GUNICORN_CONF=entrepoints/gunicorn_config.py \
+# WORKER_CLASS=uvicorn.workers.UvicornWorker
 ```
 
-Gunicorn 启动时会在 `on_starting` 中创建/连接名为 `gunicorn_shared_mem` 的共享内存，并设置 `SHM_NAME` 环境变量，应用内 `utils/shm.py` 会自动接入该段内存做跨 worker 通信。
 
-### API 速览
+## 示例 API
 
-- 基础路由前缀：`/main`
-
-1) 写入示例（异步 DB）
-
-```http
-POST /main/
-Content-Type: application/json
-
-{
-  "game_cd": 1,
-  "user_id": 42
-}
-```
-
-2) 跨进程“配置”切换（共享内存）
+- 创建英雄（示例业务，写 PostgreSQL）
 
 ```bash
-# 读取当前值
+curl -X POST http://localhost:8000/main/ \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"a","secret_name":"sa","age":18}'
+```
+
+- 读取/更新共享内存开关 `use_model`
+
+```bash
 curl http://localhost:8000/main/use_model
-
-# 自增并返回新值
 curl -X PUT http://localhost:8000/main/use_model
 ```
 
-3) 流式传输（SSE）
+- 更新配置表并通知所有进程（避免惊群）
+
+```bash
+curl -X PUT http://localhost:8000/main/update_table/config1
+```
+
+- SSE 流式推送（按秒推送，优雅停止）
 
 ```bash
 curl -N http://localhost:8000/main/stream
-# 输出示例：
-# data: {"code":0,"success":true,"message":"success","data":{"exec_time":0,"use_model":1}}
-# data: {"code":0,"success":true,"message":"success","data":{"exec_time":1,"use_model":1}}
-# ...
-# data: {"code":1,"success":true,"message":"stop streaming","data":{}}
 ```
 
-说明：
-- 服务收到关闭信号（SIGINT/SIGTERM）后，流式会优雅结束并发送一次“stop streaming”事件，避免连接悬挂或数据错乱。
-- 若你在自己的长流任务中使用 `GracefulRunner`，建议在应用生命周期中注册信号处理：
 
-```python
-# src/app/main.py（示例片段）
-from .utils.runner import runner
+## 实践要点与注意事项
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    runner.setup_signal_handlers()
-    async with async_engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
-    yield
-```
+- 共享内存值为单字节（0-255），`delta` 自增时会按 255 取模。
+- 如需新增共享键，请在 `src/app/utils/shm.py` 的 `regis` 中登记，并确保共享段容量充足（`size`）。
+- `ConfigTable` 将配置表缓存为 DataFrame，适合体量小、读取频繁的表；更新频率低且可接受最终一致性。
+- 长耗时操作前可主动关闭数据库会话，避免连接池被占满（示例见 `src/app/routers/main.py`）。
+- 分布式（多机）时，应以 Redis 等替代本地共享内存做跨进程/跨主机通知。
 
-### 关键实现点
 
-- 异步数据库（`src/app/database.py`）
-  - `create_async_engine` + `async_sessionmaker`
-  - 启动时自动建表：`SQLModel.metadata.create_all`
-  - 连接池可通过环境变量调整（大小、TTL、pre_ping、max_overflow）
+## 依赖
 
-- 共享内存（`src/app/utils/shm.py`）
-  - 以字节位作为寄存器（如 `running/config/use_model`），值域 0-255 循环
-  - `push(key, value|delta)` 原子式写入并返回新值；`__getitem__` 读取最新值
-  - 单机多进程轻量同步；分布式推荐改为 Redis
+见 `pyproject.toml`：`fastapi`、`uvicorn`、`sqlmodel`、`asyncpg`、`psycopg2`、`pandas`、`loguru`、`pydantic-settings`、`sentry-sdk`、`gunicorn` 等。
 
-- 流式传输（`src/app/routers/main.py`）
-  - SSE 标准输出：`yield f"data: {json}\n\n"`
-  - 在循环中检查 `runner` 状态与共享内存开关，必要时发送停止事件并清理
 
-- SQLModel 继承风格（`src/app/models/task1.py`）
-  - `BaseData` 统一字段；`Data(table=True)` 声明表；`RequestData` 作为入参模型
-  - 响应模型 `ResponseData`，配合统一响应壳 `Response[T]`
+## 许可
 
-- 配置与安全（`src/app/config.py`）
-  - `ENVIRONMENT` 枚举：`DEV/QA/STAGING/GOLD`
-  - STAGING/GOLD 强制要求 `SENTRY_DSN`，否则启动即报错
-  - CORS、OpenAPI、root_path 可按环境开关
-
-### 常见问题（FAQ）
-
-- 如何将共享内存换成 Redis？
-  - 在 `utils/shm.py` 替换为 Redis 客户端（如 `aioredis`），并按需实现 `__getitem__/push` 接口。
-
-- 流式任务在关停时还会占用很久？
-  - 确保在生命周期里调用了 `runner.setup_signal_handlers()`，并在流循环里检查 `runner` 状态及时退出。
-
-### 许可证
-
-未明确指定许可证，可按需添加。
+仅用于教学与内部演示，可自由在组织内复用、改造。
 
 
